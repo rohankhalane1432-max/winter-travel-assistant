@@ -1,0 +1,636 @@
+﻿AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AI-Powered Winter Travel Connection Risk Assistant
+  Provisions Amazon Cognito User Pool, API Gateway HTTP API with JWT Authorizer,
+  AWS Lambda handlers (Node.js 20, ARM64), user-isolated DynamoDB tables with GSIs,
+  Amazon SNS topic, EventBridge scheduled monitoring rule, and least-privilege IAM
+  roles with Amazon Bedrock Converse permissions.
+
+Parameters:
+  StageName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  TrainDataProvider:
+    Type: String
+    Default: mock
+    AllowedValues: [mock, railway_api]
+    Description: Use 'mock' for sample data or 'railway_api' for configured external API.
+  AllowMockFallback:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Explicit opt-in only to fall back to clearly labeled SAMPLE DATA when railway_api fails.
+  RailwayApiProviderType:
+    Type: String
+    Default: generic
+    AllowedValues: [generic, rapidapi_irctc]
+  RailwayApiUrl:
+    Type: String
+    Default: ''
+    Description: Documented external railway live running-status API URL (leave blank in mock mode).
+  RailwayApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: External railway API key (prefer Secrets Manager / SSM SecureString in production).
+  RailwayApiHost:
+    Type: String
+    Default: ''
+    Description: Optional X-RapidAPI-Host header when using RapidAPI-hosted providers.
+  RailwayApiMaxRequestsPerRun:
+    Type: Number
+    Default: 25
+  RailwayApiDailyLimit:
+    Type: Number
+    Default: 100
+  TrainCacheTtlSeconds:
+    Type: Number
+    Default: 300
+  StaleThresholdMinutes:
+    Type: Number
+    Default: 30
+  BedrockEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  BedrockModelId:
+    Type: String
+    Default: in.anthropic.claude-haiku-5-5
+  RiskLowThresholdMin:
+    Type: Number
+    Default: 45
+  RiskMediumThresholdMin:
+    Type: Number
+    Default: 15
+  MonitorIntervalMinutes:
+    Type: Number
+    Default: 10
+    MinValue: 5
+    MaxValue: 1440
+    Description: EventBridge polling interval (adjust to match railway API rate limits).
+  DefaultTimezone:
+    Type: String
+    Default: Asia/Kolkata
+  CorsAllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: Restrict to your AWS Amplify domain in production (e.g. https://main.xxxx.amplifyapp.com).
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Timeout: 20
+    MemorySize: 256
+    Architectures:
+      - arm64
+    CodeUri: ../backend/
+    Environment:
+      Variables:
+        NODE_ENV: !Ref StageName
+        AUTH_MODE: cognito
+        COGNITO_USER_POOL_ID: !Ref WinterTravelUserPool
+        COGNITO_CLIENT_ID: !Ref WinterTravelUserPoolClient
+        STORAGE_MODE: dynamodb
+        TRAIN_DATA_PROVIDER: !Ref TrainDataProvider
+        ALLOW_MOCK_FALLBACK: !Ref AllowMockFallback
+        RAILWAY_API_PROVIDER_TYPE: !Ref RailwayApiProviderType
+        RAILWAY_API_URL: !Ref RailwayApiUrl
+        RAILWAY_API_KEY: !Ref RailwayApiKey
+        RAILWAY_API_HOST: !Ref RailwayApiHost
+        RAILWAY_API_TIMEOUT_MS: '8000'
+        RAILWAY_API_MAX_RETRIES: '2'
+        RAILWAY_API_MAX_REQUESTS_PER_RUN: !Ref RailwayApiMaxRequestsPerRun
+        RAILWAY_API_DAILY_LIMIT: !Ref RailwayApiDailyLimit
+        TRAIN_CACHE_TTL_SECONDS: !Ref TrainCacheTtlSeconds
+        STALE_THRESHOLD_MINUTES: !Ref StaleThresholdMinutes
+        JOURNEYS_TABLE: !Ref JourneysTable
+        NOTIFICATIONS_TABLE: !Ref NotificationsTable
+        RISK_HISTORY_TABLE: !Ref RiskHistoryTable
+        BEDROCK_ENABLED: !Ref BedrockEnabled
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        SNS_ENABLED: 'true'
+        SNS_TOPIC_ARN: !Ref ConnectionAlertsTopic
+        RISK_LOW_THRESHOLD_MIN: !Ref RiskLowThresholdMin
+        RISK_MEDIUM_THRESHOLD_MIN: !Ref RiskMediumThresholdMin
+        MONITOR_INTERVAL_MINUTES: !Ref MonitorIntervalMinutes
+        DEFAULT_TIMEZONE: !Ref DefaultTimezone
+        CORS_ALLOWED_ORIGIN: !Ref CorsAllowedOrigin
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Amazon Cognito User Pool & SPA Client
+  # ---------------------------------------------------------------------------
+  WinterTravelUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub winter-travel-users-${StageName}
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      Schema:
+        - Name: name
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: false
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: Verify your RailGuard Winter account
+        EmailMessage: Your RailGuard Winter verification OTP code is {####}.
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  WinterTravelUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub winter-travel-web-client-${StageName}
+      UserPoolId: !Ref WinterTravelUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+
+  # ---------------------------------------------------------------------------
+  # HTTP API Gateway (v2) with Cognito JWT Authorizer
+  # ---------------------------------------------------------------------------
+  WinterTravelHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref CorsAllowedOrigin
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Request-Id
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        MaxAge: 300
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${WinterTravelUserPool}
+              audience:
+                - !Ref WinterTravelUserPoolClient
+
+  # ---------------------------------------------------------------------------
+  # DynamoDB Tables (User-Isolated Partition Key: userId = Cognito sub)
+  # ---------------------------------------------------------------------------
+  JourneysTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub WinterTravelJourneys-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: journeyId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: journeyDate
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: journeyId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: StatusIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: journeyDate
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      SSESpecification:
+        SSEEnabled: true
+
+  NotificationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub WinterTravelNotifications-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: notificationId
+          AttributeType: S
+        - AttributeName: dedupeKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: notificationId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: DedupeIndex
+          KeySchema:
+            - AttributeName: dedupeKey
+              KeyType: HASH
+          Projection:
+            ProjectionType: KEYS_ONLY
+      SSESpecification:
+        SSEEnabled: true
+
+  RiskHistoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub WinterTravelRiskHistory-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: journeyId
+          AttributeType: S
+        - AttributeName: recordedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: journeyId
+          KeyType: HASH
+        - AttributeName: recordedAt
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+
+  # ---------------------------------------------------------------------------
+  # Amazon SNS Topic for Risk Alerts
+  # ---------------------------------------------------------------------------
+  ConnectionAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub winter-travel-connection-alerts-${StageName}
+      DisplayName: Winter Travel Alerts
+
+  # ---------------------------------------------------------------------------
+  # Public read-only train lookup backed by backend/data/train_info.csv
+  # ---------------------------------------------------------------------------
+  SearchTrainInfoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/trainInfoHandlers.searchTrainsHandler
+      Events:
+        SearchTrainInfoRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /trains/search
+            Method: GET
+            Auth:
+              Authorizer: NONE
+
+  GetTrainInfoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/trainInfoHandlers.getTrainInfoHandler
+      Events:
+        GetTrainInfoRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /trains/{trainNumber}
+            Method: GET
+            Auth:
+              Authorizer: NONE
+
+  # ---------------------------------------------------------------------------
+  # AWS Lambda Functions (Protected by CognitoJwtAuthorizer by default)
+  # ---------------------------------------------------------------------------
+  CreateJourneyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/createJourney.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JourneysTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RiskHistoryTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NotificationsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt ConnectionAlertsTopic.TopicName
+        - Statement:
+            - Sid: BedrockConverseAccess
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - arn:aws:bedrock:ap-south-1:246487278010:inference-profile/in.anthropic.claude-haiku-5-5
+                - arn:aws:bedrock:ap-south-1::foundation-model/anthropic.claude-haiku-5-5
+                - arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-5-5
+            - Sid: DirectSmsPublish
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: '*'
+      Events:
+        CreateJourneyRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /journeys
+            Method: POST
+
+  GetJourneyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/getJourney.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref JourneysTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref RiskHistoryTable
+      Events:
+        GetJourneyRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /journeys/{journeyId}
+            Method: GET
+
+  ListJourneysFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/listJourneys.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref JourneysTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref RiskHistoryTable
+      Events:
+        ListJourneysRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /journeys
+            Method: GET
+
+  UpdateJourneyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/updateJourney.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JourneysTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RiskHistoryTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NotificationsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt ConnectionAlertsTopic.TopicName
+        - Statement:
+            - Sid: BedrockConverseAccess
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - arn:aws:bedrock:ap-south-1:246487278010:inference-profile/in.anthropic.claude-haiku-5-5
+                - arn:aws:bedrock:ap-south-1::foundation-model/anthropic.claude-haiku-5-5
+                - arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-5-5
+            - Sid: DirectSmsPublish
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: '*'
+      Events:
+        UpdateJourneyRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /journeys/{journeyId}
+            Method: PUT
+
+  DeleteJourneyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/deleteJourney.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JourneysTable
+      Events:
+        DeleteJourneyRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /journeys/{journeyId}
+            Method: DELETE
+
+  CalculateRiskFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/calculateRisk.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JourneysTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RiskHistoryTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NotificationsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt ConnectionAlertsTopic.TopicName
+        - Statement:
+            - Sid: BedrockConverseAccess
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - arn:aws:bedrock:ap-south-1:246487278010:inference-profile/in.anthropic.claude-haiku-5-5
+                - arn:aws:bedrock:ap-south-1::foundation-model/anthropic.claude-haiku-5-5
+                - arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-5-5
+            - Sid: DirectSmsPublish
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: '*'
+      Events:
+        CalculateRiskByJourney:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /journeys/{journeyId}/risk
+            Method: POST
+        CalculateRiskAdHoc:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /risk/calculate
+            Method: POST
+
+  GetAlternativesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/getAlternatives.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref JourneysTable
+      Events:
+        GetAlternativesRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /journeys/{journeyId}/alternatives
+            Method: GET
+
+  GetNotificationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/getNotifications.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NotificationsTable
+      Events:
+        ListNotificationsRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /notifications
+            Method: GET
+        MarkAllReadRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /notifications/read-all
+            Method: POST
+        UpdateNotificationRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /notifications/{notificationId}
+            Method: PATCH
+
+  UserProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/authHandlers.profileHandler
+      Events:
+        GetProfileRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /auth/profile
+            Method: GET
+        UpdateProfileRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /auth/profile
+            Method: PUT
+
+  SystemStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/systemStatus.statusHandler
+      Events:
+        HealthRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        StatusRoute:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /system/status
+            Method: GET
+            Auth:
+              Authorizer: NONE
+
+  MonitorConnectionsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/handlers/monitorConnections.handler
+      Timeout: 60
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JourneysTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NotificationsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RiskHistoryTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt ConnectionAlertsTopic.TopicName
+        - Statement:
+            - Sid: BedrockConverseAccess
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - arn:aws:bedrock:ap-south-1:246487278010:inference-profile/in.anthropic.claude-haiku-5-5
+                - arn:aws:bedrock:ap-south-1::foundation-model/anthropic.claude-haiku-5-5
+                - arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-5-5
+            - Sid: DirectSmsPublish
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: '*'
+      Events:
+        ScheduledMonitor:
+          Type: Schedule
+          Properties:
+            Name: !Sub winter-travel-monitor-${StageName}
+            Description: Periodically re-evaluates active journeys across all users via StatusIndex GSI.
+            Schedule: !Sub rate(${MonitorIntervalMinutes} minutes)
+            Enabled: true
+        ManualMonitorTrigger:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WinterTravelHttpApi
+            Path: /monitor/run
+            Method: POST
+
+Outputs:
+  ApiBaseUrl:
+    Description: API Gateway HTTP API endpoint URL (set as VITE_API_BASE_URL in Amplify)
+    Value: !Sub https://${WinterTravelHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  CognitoUserPoolId:
+    Description: Amazon Cognito User Pool ID (set as VITE_COGNITO_USER_POOL_ID in Amplify)
+    Value: !Ref WinterTravelUserPool
+  CognitoClientId:
+    Description: Amazon Cognito App Client ID (set as VITE_COGNITO_CLIENT_ID in Amplify)
+    Value: !Ref WinterTravelUserPoolClient
+  JourneysTableName:
+    Value: !Ref JourneysTable
+  NotificationsTableName:
+    Value: !Ref NotificationsTable
+  RiskHistoryTableName:
+    Value: !Ref RiskHistoryTable
+  AlertsTopicArn:
+    Value: !Ref ConnectionAlertsTopic
+  MonitorFunctionName:
+    Value: !Ref MonitorConnectionsFunction

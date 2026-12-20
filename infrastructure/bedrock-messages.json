@@ -1,0 +1,10 @@
+[
+    {
+        "content":  [
+                        {
+                            "text":  "Reply with only: Bedrock connection successful"
+                        }
+                    ],
+        "role":  "user"
+    }
+]
